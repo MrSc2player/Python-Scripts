@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
-Universal CHD Converter v8.1
+Universal CHD Converter v8.2
 Wandelt PS2 ISO, PSP ISO, PS1/Saturn/Dreamcast Cue+Bin (und Dreamcast GDI) in CHD um.
+
+NEU IN v8.2:
+  - Interaktiver Menue-Loop: Nach erfolgreichem Abschluss, Fehler oder Abbruch
+    (Strg+C) kehrt das Skript automatisch zurueck ins Auswahlmenue.
+  - Strg+C waehrend einer Konvertierung bricht zuverlaessig ab: Der chdman-
+    Prozess wird beendet, eine halbfertige CHD entfernt, ein Zwischenbericht
+    angezeigt und es geht zurueck ins Menue.
+  - Beenden nur ueber Menuepunkt 7 oder Strg+C im Menue.
 
 Hinweise zur technischen Umsetzung:
   - PS2 und PSP nutzen denselben chdman-Befehl (createdvd), da beide als DVD-
@@ -11,7 +19,7 @@ Hinweise zur technischen Umsetzung:
 
 Verwendung:
     python3 universal_chd_converter.py [ORDNER] [Optionen]
-    python3 universal_chd_converter.py            # interaktives Menue
+    python3 universal_chd_converter.py            # interaktives Menue (Loop)
 
 Beispiele:
     python3 universal_chd_converter.py /roms/ps2 --ps2     # PS2 ISOs
@@ -118,8 +126,31 @@ def check_chdman(logger):
     return True
 
 
+class AbortedByUser(Exception):
+    """Wird ausgeloesst, wenn der Benutzer Strg+C drueckt."""
+
+
+def _kill_process(process):
+    """Beendet einen chdman-Prozess robust (SIGTERM, dann SIGKILL)."""
+    if process is None or process.poll() is not None:
+        return
+    try:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    except Exception:
+        pass
+
+
 def run_chdman_live(cmd, log_handle=None):
     """Fuehrt chdman aus und zeigt die Ausgabe live im Terminal.
+
+    NEU IN v8.2: Bei Strg+C wird der chdman-Prozess zuverlaessig beendet
+    (terminate/kill), bevor AbortedByUser nach oben gereicht wird. Vorher
+    konnte der Kindprozess weiterlaufen und das Terminal blockieren.
 
     Ohne log_handle wird stdout/stderr geerbt -> ungepufferte Live-Ausgabe
     inklusive Fortschrittszeilen mit Wagenruecklauf.
@@ -131,7 +162,15 @@ def run_chdman_live(cmd, log_handle=None):
     sys.stdout.flush()
 
     if log_handle is None:
-        return subprocess.run(cmd).returncode
+        process = subprocess.Popen(cmd)
+        try:
+            process.wait()
+        except KeyboardInterrupt:
+            # Das Terminal hat SIGINT an die ganze Prozessgruppe geschickt,
+            # wir sichern ab, dass chdman wirklich tot ist.
+            _kill_process(process)
+            raise AbortedByUser()
+        return process.returncode
 
     process = subprocess.Popen(
         cmd,
@@ -141,14 +180,18 @@ def run_chdman_live(cmd, log_handle=None):
     )
     assert process.stdout is not None
 
-    while True:
-        chunk = process.stdout.read1(4096)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
-        log_handle.write(_strip_ansi(chunk.decode("utf-8", "replace")))
-        log_handle.flush()
+    try:
+        while True:
+            chunk = process.stdout.read1(4096)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            log_handle.write(_strip_ansi(chunk.decode("utf-8", "replace")))
+            log_handle.flush()
+    except KeyboardInterrupt:
+        _kill_process(process)
+        raise AbortedByUser()
 
     process.wait()
     return process.returncode
@@ -334,7 +377,12 @@ def convert_iso(iso_file: Path, kind: str, verbose: bool = False,
     if verbose:
         logger.raw(f"  Befehl: {' '.join(cmd)}")
 
-    returncode = run_chdman_live(cmd, log_handle=log_handle)
+    try:
+        returncode = run_chdman_live(cmd, log_handle=log_handle)
+    except AbortedByUser:
+        logger.error(f"  Abgebrochen: {iso_file.name}")
+        _remove_partial(chd_file, logger)
+        raise
 
     if returncode == 0:
         logger.raw(f"  {GREEN}\u2713 Fertig{RESET}")
@@ -389,7 +437,12 @@ def convert_cue_or_gdi(source_file: Path, kind: str, verbose: bool = False,
     if verbose:
         logger.raw(f"  Befehl: {' '.join(cmd)}")
 
-    returncode = run_chdman_live(cmd, log_handle=log_handle)
+    try:
+        returncode = run_chdman_live(cmd, log_handle=log_handle)
+    except AbortedByUser:
+        logger.error(f"  Abgebrochen: {source_file.name}")
+        _remove_partial(chd_file, logger)
+        raise
 
     if returncode == 0:
         logger.raw(f"  {GREEN}\u2713 Fertig{RESET}")
@@ -439,7 +492,12 @@ def interactive_menu():
     print(f"{BOLD}{CYAN}Universal CHD Converter{RESET}")
     print(MENU)
 
-    choice = input("  Auswahl (1-7): ").strip()
+    try:
+        choice = input("  Auswahl (1-7): ").strip()
+    except (KeyboardInterrupt, EOFError):
+        # Strg+C oder Strg+D im Menue -> sauber beenden
+        return None, None
+
     if choice == "7":
         return None, None
 
@@ -456,21 +514,147 @@ def interactive_menu():
         print(f"{RED}Ungueltige Auswahl.{RESET}")
         return None, None
 
-    raw = input("  Quellordner (Enter = aktueller Ordner): ").strip()
+    try:
+        raw = input("  Quellordner (Enter = aktueller Ordner): ").strip()
+    except (KeyboardInterrupt, EOFError):
+        return None, None
+
     base = Path(raw).expanduser() if raw else Path.cwd()
 
     return mode, base
 
 
-# ---------------------------------------------------------------- Main
+# ---------------------------------------------------------------- Batch-Lauf
 LOGGER = Logger()
 
 
+def run_batch(base: Path, mode: str, args) -> int:
+    """Fuehrt einen kompletten Konvertierungslauf durch.
+
+    NEU IN v8.2: Kapselt den frueheren Hauptteil. Ein Strg+C waehrend der
+    Konvertierung fuehrt zu einem Zwischenbericht, das Skript laeuft danach
+    im Menue weiter. Rueckgabe: Exit-Code des Laufs.
+    """
+    global LOGGER
+
+    log_path = None
+    if args.log:
+        log_path = (base / args.log).resolve()
+
+    LOGGER = Logger(log_path)
+
+    aborted = False
+    exit_code = 0
+
+    try:
+        LOGGER.info("Starte Universal CHD Converter")
+        LOGGER.info(f"Verzeichnis: {base}")
+        LOGGER.info(f"Modus:       {mode.upper()}")
+        LOGGER.info("(Menue/Pause: Strg+C bricht ab und kehrt ins Menue zurueck)")
+
+        if not check_chdman(LOGGER):
+            return 1
+
+        if log_path:
+            LOGGER.info(f"Logdatei:    {log_path}")
+
+        files = collect_files(base, mode)
+        if not files:
+            LOGGER.warn(f"Keine passenden Dateien in {base} gefunden")
+            return 0
+
+        LOGGER.info(f"Gefundene Dateien: {len(files)}")
+        LOGGER.raw()
+
+        counters = {"ok": 0, "skip": 0, "fail": 0, "dry": 0, "abort": 0}
+        last_dir = base
+
+        for index, source in enumerate(files, start=1):
+            # Ordnerwechsel sichtbar machen (nur einmal pro Ordner)
+            if source.parent != last_dir:
+                last_dir = source.parent
+                try:
+                    rel = source.parent.relative_to(base)
+                except ValueError:
+                    rel = source.parent
+                LOGGER.raw(f"{MAGENTA}# {rel}{RESET}")
+
+            kind = get_kind_name(mode, source)
+
+            # Entscheidung: ISO-Befehl (DVD) oder CD-Befehl?
+            suffix = source.suffix.lower()
+            try:
+                if suffix == ".iso":
+                    # PS2 oder PSP (beide DVD, aber unterschiedliche Plattform)
+                    plat = "PS2" if mode == "ps2" else "PSP"
+                    status = convert_iso(source, plat, verbose=args.verbose,
+                                         overwrite=args.overwrite,
+                                         log_handle=LOGGER.handle,
+                                         dry_run=args.dry_run)
+                else:
+                    # .cue oder .gdi -> createcd (PS1, Saturn, Dreamcast)
+                    status = convert_cue_or_gdi(source, kind,
+                                                verbose=args.verbose,
+                                                overwrite=args.overwrite,
+                                                log_handle=LOGGER.handle,
+                                                dry_run=args.dry_run)
+            except AbortedByUser:
+                counters["abort"] = len(files) - index + 1
+                aborted = True
+                break
+
+            if status == "ok":
+                counters["ok"] += 1
+                if args.verify:
+                    chd = source.with_suffix(".chd")
+                    LOGGER.raw("  Verifiziere ...")
+                    if verify_chd(chd):
+                        LOGGER.success("  Verifizierung bestanden")
+                    else:
+                        LOGGER.error("  Verifizierung fehlgeschlagen!")
+                        counters["ok"] -= 1
+                        counters["fail"] += 1
+            elif status == "skip":
+                counters["skip"] += 1
+            elif status == "dry":
+                counters["dry"] += 1
+            else:
+                counters["fail"] += 1
+
+            LOGGER.raw()
+
+        LOGGER.raw("=" * 56)
+        if aborted:
+            LOGGER.error("Abbruch durch Benutzer (Strg+C) - Zwischenbericht")
+        else:
+            LOGGER.info("Abschlussbericht")
+        LOGGER.raw(f"  Verarbeitet:      {len(files)}")
+        LOGGER.raw(f"  {GREEN}Erfolgreich:{RESET}      {counters['ok']}")
+        LOGGER.raw(f"  {YELLOW}Uebersprungen:{RESET}     {counters['skip']}")
+        LOGGER.raw(f"  {RED}Fehlgeschlagen:{RESET}   {counters['fail']}")
+        if counters["abort"]:
+            LOGGER.raw(f"  {RED}Abgebrochen:{RESET}      {counters['abort']}")
+        if counters["dry"]:
+            LOGGER.raw(f"  Nur Dry-Run:      {counters['dry']}")
+        LOGGER.raw("=" * 56)
+
+        exit_code = 1 if counters["fail"] > 0 else 0
+
+    finally:
+        # Ganz wichtig: Logdatei schliessen, sonst bleibt das Handle offen
+        # und nachfolgende Eingaben koennen sich "tot" anfuehlen.
+        LOGGER.close()
+        sys.stdout.flush()
+
+    return exit_code
+
+
+# ---------------------------------------------------------------- Sammeln
 def collect_files(base: Path, mode: str):
     """Sammelt die zu bearbeitenden Dateien je nach Modus.
 
-    BEHOBEN IN v8.1: Alle Modi verwenden nun .suffix.lower(),
-    damit auch .ISO oder .CUE mit Grossbuchstaben erkannt werden.
+    Alle Modi verwenden .suffix.lower(), damit auch .ISO oder .CUE mit
+    Grossbuchstaben erkannt werden.
     """
     # Unified approach: alle Modi nutzen case-insensitive Suche
     all_files = [
@@ -520,9 +704,8 @@ def get_kind_name(mode: str, source: Path) -> str:
     return "UNKNOWN"
 
 
-def main():
-    global LOGGER
-
+# ---------------------------------------------------------------- Main
+def parse_args():
     parser = argparse.ArgumentParser(
         description="Universal CHD Converter: PS2/PSP ISO, PS1/Saturn/DC Cue+Bin",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -537,7 +720,7 @@ def main():
     )
 
     parser.add_argument("directory", nargs="?", default=None,
-                        help="Startverzeichnis (ohne Angabe: Menue)")
+                        help="Startverzeichnis (ohne Angabe: Menue mit Loop)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--ps2", action="store_true",
                        help="Nur PS2 ISOs konvertieren")
@@ -565,130 +748,73 @@ def main():
     parser.add_argument("--verify", action="store_true",
                         help="Nach jeder Konvertierung chdman verify")
 
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def mode_from_flags(args):
+    """Bestimmt den Modus aus den CLI-Flags. Rueckgabe: mode oder None."""
+    if args.ps2:
+        return "ps2"
+    if args.psp:
+        return "psp"
+    if args.ps1:
+        return "ps1"
+    if args.saturn:
+        return "saturn"
+    if args.dreamcast:
+        return "dreamcast"
+    if args.auto:
+        return "auto"
+    return None
+
+
+def main():
+    args = parse_args()
 
     if args.no_color:
         disable_colors()
     else:
         maybe_disable_colors_on_pipe()
 
-    # Modus bestimmen: CLI-Flags haben Vorrang, sonst Menue
-    if args.directory is None:
-        mode, base = interactive_menu()
-        if mode is None:
-            sys.exit(0)
-    else:
+    # ---- Modus A: Ordner per CLI uebergeben -> alter Einzel-Durchlauf
+    if args.directory is not None:
         base = Path(args.directory).expanduser().resolve()
-        if args.ps2:
-            mode = "ps2"
-        elif args.psp:
-            mode = "psp"
-        elif args.ps1:
-            mode = "ps1"
-        elif args.saturn:
-            mode = "saturn"
-        elif args.dreamcast:
-            mode = "dreamcast"
-        else:
-            mode = "auto"
+        mode = mode_from_flags(args) or "auto"
 
-    if not base.is_dir():
-        print(f"{RED}[ERROR]{RESET} Verzeichnis nicht gefunden: {base}",
-              flush=True)
-        sys.exit(1)
-
-    log_path = None
-    if args.log:
-        log_path = (base / args.log).resolve()
-
-    LOGGER = Logger(log_path)
-
-    try:
-        LOGGER.info("Starte Universal CHD Converter")
-        LOGGER.info(f"Verzeichnis: {base}")
-        LOGGER.info(f"Modus:       {mode.upper()}")
-
-        if not check_chdman(LOGGER):
+        if not base.is_dir():
+            print(f"{RED}[ERROR]{RESET} Verzeichnis nicht gefunden: {base}",
+                  flush=True)
             sys.exit(1)
 
-        if log_path:
-            LOGGER.info(f"Logdatei:    {log_path}")
+        code = run_batch(base, mode, args)
+        sys.exit(code)
 
-        files = collect_files(base, mode)
-        if not files:
-            LOGGER.warn(f"Keine passenden Dateien in {base} gefunden")
+    # ---- Modus B: Interaktives Menue als Endlosschleife
+    # Nach jedem Lauf (erfolgreich, Fehler oder Abbruch) kehren wir ins
+    # Menue zurueck. Beenden nur ueber Punkt 7 oder Strg+C im Menue.
+    while True:
+        try:
+            mode, base = interactive_menu()
+        except Exception:
+            mode, base = None, None
+
+        if mode is None:
+            print(f"\n{BOLD}Auf Wiedersehen!{RESET}", flush=True)
             sys.exit(0)
 
-        LOGGER.info(f"Gefundene Dateien: {len(files)}")
-        LOGGER.raw()
+        if not base.is_dir():
+            print(f"{RED}[ERROR]{RESET} Verzeichnis nicht gefunden: {base}",
+                  flush=True)
+            LOGGER.raw("Zurueck im Menue ...\n")
+            continue
 
-        counters = {"ok": 0, "skip": 0, "fail": 0, "dry": 0}
-        last_dir = base
+        try:
+            run_batch(base, mode, args)
+        except AbortedByUser:
+            print(f"\n{YELLOW}Lauf abgebrochen.{RESET}", flush=True)
 
-        for source in files:
-            # Ordnerwechsel sichtbar machen (nur einmal pro Ordner)
-            if source.parent != last_dir:
-                last_dir = source.parent
-                try:
-                    rel = source.parent.relative_to(base)
-                except ValueError:
-                    rel = source.parent
-                LOGGER.raw(f"{MAGENTA}# {rel}{RESET}")
-
-            kind = get_kind_name(mode, source)
-
-            # Entscheidung: ISO-Befehl (DVD) oder CD-Befehl?
-            suffix = source.suffix.lower()
-            if suffix == ".iso":
-                # PS2 oder PSP (beide DVD, aber unterschiedliche Plattform)
-                plat = "PS2" if mode == "ps2" else "PSP"
-                status = convert_iso(source, plat, verbose=args.verbose,
-                                     overwrite=args.overwrite,
-                                     log_handle=LOGGER.handle,
-                                     dry_run=args.dry_run)
-            else:
-                # .cue oder .gdi -> createcd (PS1, Saturn, Dreamcast)
-                status = convert_cue_or_gdi(source, kind, verbose=args.verbose,
-                                            overwrite=args.overwrite,
-                                            log_handle=LOGGER.handle,
-                                            dry_run=args.dry_run)
-
-            if status == "ok":
-                counters["ok"] += 1
-                if args.verify:
-                    chd = source.with_suffix(".chd")
-                    LOGGER.raw("  Verifiziere ...")
-                    if verify_chd(chd):
-                        LOGGER.success("  Verifizierung bestanden")
-                    else:
-                        LOGGER.error("  Verifizierung fehlgeschlagen!")
-                        counters["ok"] -= 1
-                        counters["fail"] += 1
-            elif status == "skip":
-                counters["skip"] += 1
-            elif status == "dry":
-                counters["dry"] += 1
-            else:
-                counters["fail"] += 1
-
-            LOGGER.raw()
-
-        LOGGER.raw("=" * 56)
-        LOGGER.info("Abschlussbericht")
-        LOGGER.raw(f"  Verarbeitet:      {len(files)}")
-        LOGGER.raw(f"  {GREEN}Erfolgreich:{RESET}      {counters['ok']}")
-        LOGGER.raw(f"  {YELLOW}Uebersprungen:{RESET}     {counters['skip']}")
-        LOGGER.raw(f"  {RED}Fehlgeschlagen:{RESET}   {counters['fail']}")
-        if counters["dry"]:
-            LOGGER.raw(f"  Nur Dry-Run:      {counters['dry']}")
-        LOGGER.raw("=" * 56)
-
-        exit_code = 1 if counters["fail"] > 0 else 0
-
-    finally:
-        LOGGER.close()
-
-    sys.exit(exit_code)
+        print(f"\n{BOLD}{CYAN}Zurueck im Auswahlmenue."
+              f"{RESET} (7 oder Strg+C beendet)\n", flush=True)
 
 
 if __name__ == "__main__":
